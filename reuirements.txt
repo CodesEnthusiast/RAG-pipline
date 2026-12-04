@@ -1,0 +1,7 @@
+pdfplumber
+PyMuPDF
+pdf2image
+pytesseract
+opencv-python
+numpy
+Pillow

@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""
+PDF Agent Orchestrator
+=======================
+Wires Qwen3.5:9b (via Ollama) to the pdf_extractor tool.
+
+⚠  KNOWN ISSUE — Ollama + Qwen3.5 tool calling
+   As of Ollama ≤ 0.17.4, Qwen3.5 tool calls are rendered with the wrong
+   template, causing HTTP 500s and corrupted multi-turn prompts.
+   FIX: upgrade to Ollama >= 0.17.5 before running this.
+
+   If you still see problems, run with --no-native-tools to switch to the
+   text-based fallback parser (model outputs <tool_call> XML; we parse it).
+
+USAGE
+  python orchestrator.py
+  python orchestrator.py --think                 # enable Qwen3 thinking mode
+  python orchestrator.py --no-native-tools       # force text-based fallback
+  python orchestrator.py --model qwen3:8b        # use a different model
+
+REQUIREMENTS
+  pip install ollama
+  ollama pull qwen3.5:9b
+  Place this file in the same directory as pdf_extractor.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import textwrap
+from pathlib import Path
+
+# ── Import pdf_extractor from same directory ──────────────────────────────────
+sys.path.insert(0, str(Path(__file__).parent))
+try:
+    from pdf_extractor import PDFExtractor
+except ImportError as e:
+    print(f"ERROR: Could not import pdf_extractor.py — {e}")
+    print("Make sure orchestrator.py is in the same directory as pdf_extractor.py")
+    sys.exit(1)
+
+try:
+    from ollama import chat, ChatResponse, ResponseError
+except ImportError:
+    print("ERROR: ollama library not installed. Run: pip install ollama")
+    sys.exit(1)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Tool implementation
+#  Ollama can auto-generate a JSON schema from Python type hints + docstring.
+#  Keep the docstring clean — it becomes the tool description the model sees.
+# ════════════════════════════════════════════════════════════════════════════
+
+def extract_pdf(
+    pdf_path: str,
+    region_ocr: str = "off",
+    enable_ocr: bool = True,
+) -> str:
+    """
+    Extract all content from a PDF file and return structured JSON.
+
+    Use this tool whenever the user references, mentions, or asks about
+    a PDF document. Call it once per file; reuse the result for follow-ups.
+
+    Args:
+        pdf_path:   Path to the PDF file (absolute or relative).
+        region_ocr: How to handle mixed raster+text pages.
+                    "off"    — disabled, fastest (default).
+                    "auto"   — detect automatically; use for scanned or old PDFs.
+                    "always" — run on every page; use only if "auto" misses content.
+        enable_ocr: Whether to OCR images embedded in the PDF (default True).
+                    Set False for a quick pass when images are not important.
+
+    Returns:
+        JSON string. Top-level keys:
+          source          — filename
+          total_pages     — page count
+          total_elements  — number of extracted elements
+          stats           — element counts by type
+          elements        — list of typed content blocks in reading order
+    """
+    if region_ocr not in ("off", "auto", "always"):
+        region_ocr = "off"
+    try:
+        result = PDFExtractor(
+            pdf_path,
+            enable_ocr=enable_ocr,
+            region_ocr=region_ocr,
+        ).extract()
+        return json.dumps(result, ensure_ascii=False, default=str)
+    except FileNotFoundError:
+        return json.dumps({"error": f"File not found: {pdf_path}"})
+    except Exception as exc:
+        return json.dumps({"error": f"Extraction failed: {exc}"})
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Tool registry  — add more tools here as your agent grows
+# ════════════════════════════════════════════════════════════════════════════
+
+TOOLS: dict[str, callable] = {
+    "extract_pdf": extract_pdf,
+}
+
+
+def dispatch(name: str, arguments: dict) -> str:
+    """Execute a tool call and return the result as a string."""
+    fn = TOOLS.get(name)
+    if fn is None:
+        return json.dumps({"error": f"Unknown tool: {name!r}"})
+    try:
+        return fn(**arguments)
+    except TypeError as exc:
+        return json.dumps({"error": f"Bad arguments for {name!r}: {exc}"})
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Fallback: text-based tool call parser
+#
+#  When Ollama's native tool calling breaks (known Qwen3.5 bug), the model
+#  often outputs the tool call as raw text in one of these formats:
+#
+#    Format A — Qwen3-Coder XML (what Qwen3.5 was trained on):
+#      <tool_call>
+#      {"name": "extract_pdf", "arguments": {"pdf_path": "/tmp/doc.pdf"}}
+#      </tool_call>
+#
+#    Format B — Hermes JSON (what Ollama incorrectly sends):
+#      {"name": "extract_pdf", "arguments": {"pdf_path": "/tmp/doc.pdf"}}
+#
+#  We detect and parse both.
+# ════════════════════════════════════════════════════════════════════════════
+
+_XML_TOOL_CALL  = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_JSON_TOOL_CALL = re.compile(r'\{\s*"name"\s*:\s*"(\w+)"\s*,\s*"arguments"\s*:\s*(\{.*?\})\s*\}', re.DOTALL)
+
+
+def _parse_text_tool_calls(text: str) -> list[tuple[str, dict]]:
+    """
+    Extract tool call(s) from raw model text output.
+    Returns a list of (tool_name, arguments) tuples.
+    """
+    calls: list[tuple[str, dict]] = []
+
+    # Try XML format first (Qwen3-Coder native)
+    for m in _XML_TOOL_CALL.finditer(text):
+        try:
+            payload = json.loads(m.group(1))
+            calls.append((payload["name"], payload.get("arguments", {})))
+        except (json.JSONDecodeError, KeyError):
+            pass
+
+    # Try bare JSON format (Hermes / fallback)
+    if not calls:
+        for m in _JSON_TOOL_CALL.finditer(text):
+            try:
+                name = m.group(1)
+                args = json.loads(m.group(2))
+                calls.append((name, args))
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+    return calls
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Agent loop
+# ════════════════════════════════════════════════════════════════════════════
+
+def _load_system_prompt() -> str:
+    """Load the system prompt from agent_system_prompt.md (same directory)."""
+    prompt_path = Path(__file__).parent / "agent_system_prompt.md"
+    if prompt_path.exists():
+        return prompt_path.read_text(encoding="utf-8")
+    # Minimal inline fallback if the file is missing
+    return textwrap.dedent("""
+        You are a document intelligence agent with access to the extract_pdf tool.
+        Always call extract_pdf before answering questions about any PDF file.
+        Use content.markdown for tables. Cite page_num in answers.
+    """).strip()
+
+
+def _trim_tool_result(result_json: str, max_chars: int = 80_000) -> str:
+    """
+    Qwen3.5:9b has a 262K context window, so even large PDFs fit.
+    This trim is a safety net for truly massive documents: keep metadata,
+    all tables (most valuable for Q&A), and as many text elements as fit.
+    """
+    if len(result_json) <= max_chars:
+        return result_json
+
+    try:
+        data = json.loads(result_json)
+        elements = data.get("elements", [])
+
+        # Always keep: metadata + all tables
+        priority   = [e for e in elements if e["type"] in ("metadata", "table")]
+        rest       = [e for e in elements if e["type"] not in ("metadata", "table")]
+
+        trimmed = priority[:]
+        budget  = max_chars - len(json.dumps({**data, "elements": priority}, default=str))
+
+        for el in rest:
+            chunk = json.dumps(el, default=str)
+            if len(chunk) <= budget:
+                trimmed.append(el)
+                budget -= len(chunk)
+            else:
+                break  # stop adding text once budget exhausted
+
+        data["elements"] = trimmed
+        data["_trimmed"]  = True
+        data["_kept"]     = len(trimmed)
+        data["_dropped"]  = len(elements) - len(trimmed)
+
+        return json.dumps(data, ensure_ascii=False, default=str)
+    except Exception:
+        return result_json[:max_chars] + "\n[...TRIMMED...]"
+
+
+class PDFAgent:
+    """
+    Stateful agent that maintains conversation history across turns.
+
+    Native tool calling:
+      Passes tools=[extract_pdf] to Ollama; Ollama parses tool_calls from
+      the model response and we execute them.
+
+    Text fallback (--no-native-tools or after a ResponseError):
+      Embeds tool spec in system prompt; model outputs <tool_call> XML;
+      we detect and execute it manually.
+    """
+
+    def __init__(self, model: str, think: bool, native_tools: bool) -> None:
+        self.model        = model
+        self.think        = think
+        self.native_tools = native_tools
+        self.messages: list[dict] = [
+            {"role": "system", "content": _load_system_prompt()}
+        ]
+
+        # Inject tool spec into system prompt when not using native tool calling
+        if not native_tools:
+            self.messages[0]["content"] += _FALLBACK_TOOL_SPEC
+
+    def chat(self, user_input: str) -> str:
+        """Process one user turn and return the agent's final reply."""
+        self.messages.append({"role": "user", "content": user_input})
+
+        if self.native_tools:
+            return self._native_loop()
+        else:
+            return self._fallback_loop()
+
+    # ── Native tool calling loop ─────────────────────────────────────────────
+
+    def _native_loop(self) -> str:
+        """
+        Standard Ollama tool-calling loop. Repeats until the model stops
+        issuing tool calls. Catches ResponseError and auto-falls back to
+        text parsing if Ollama fails mid-conversation.
+        """
+        while True:
+            try:
+                response: ChatResponse = chat(
+                    model=self.model,
+                    messages=self.messages,
+                    tools=[extract_pdf],
+                    think=self.think,
+                )
+            except ResponseError as exc:
+                # Ollama 500 — known Qwen3.5 bug. Fall back for this turn.
+                print(f"\n  ⚠  Ollama tool-call error: {exc}")
+                print("     Falling back to text parser for this turn.\n")
+                return self._fallback_loop()
+
+            self.messages.append(response.message)
+
+            if not response.message.tool_calls:
+                return response.message.content or ""
+
+            # Execute each tool call the model requested
+            for call in response.message.tool_calls:
+                name   = call.function.name
+                args   = dict(call.function.arguments)
+                print(f"  → Calling {name}({_fmt_args(args)})")
+                result = _trim_tool_result(dispatch(name, args))
+                self.messages.append({
+                    "role":      "tool",
+                    "tool_name": name,
+                    "content":   result,
+                })
+
+    # ── Text-based fallback loop ─────────────────────────────────────────────
+
+    def _fallback_loop(self) -> str:
+        """
+        Fallback: model outputs tool calls as <tool_call> XML.
+        We detect them, execute, and feed the result back.
+        Max 5 iterations to prevent infinite loops.
+        """
+        for _ in range(5):
+            response: ChatResponse = chat(
+                model=self.model,
+                messages=self.messages,
+                think=self.think,
+                # No tools= parameter — model uses text-based protocol
+            )
+            content = response.message.content or ""
+            self.messages.append({"role": "assistant", "content": content})
+
+            calls = _parse_text_tool_calls(content)
+            if not calls:
+                # No tool calls found — this is the final answer
+                # Strip any <tool_call> artifacts from the output
+                clean = _XML_TOOL_CALL.sub("", content).strip()
+                return clean
+
+            for name, args in calls:
+                print(f"  → Calling {name}({_fmt_args(args)})  [fallback mode]")
+                result = _trim_tool_result(dispatch(name, args))
+                self.messages.append({
+                    "role":    "user",
+                    "content": f"<tool_response>\n{result}\n</tool_response>",
+                })
+
+        return "Reached maximum tool call iterations. Please try rephrasing."
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Fallback tool spec (injected into system prompt when native tools disabled)
+# ════════════════════════════════════════════════════════════════════════════
+
+_FALLBACK_TOOL_SPEC = """
+
+---
+
+## Tool Call Protocol (text-based)
+
+To call a tool, output EXACTLY this format and nothing else on those lines:
+
+<tool_call>
+{"name": "extract_pdf", "arguments": {"pdf_path": "PATH", "region_ocr": "off"}}
+</tool_call>
+
+The result will be returned to you in a <tool_response> block.
+After receiving it, answer the user's question using the extracted content.
+Do not explain that you are calling a tool — just call it, then answer.
+
+Available tools:
+
+extract_pdf(pdf_path, region_ocr="off", enable_ocr=True)
+  Extract all content from a PDF. Returns JSON with typed elements.
+  region_ocr: "off" | "auto" | "always"
+"""
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  CLI helpers
+# ════════════════════════════════════════════════════════════════════════════
+
+def _fmt_args(args: dict) -> str:
+    """Format tool arguments for compact display."""
+    parts = []
+    for k, v in args.items():
+        val = f'"{v}"' if isinstance(v, str) else str(v)
+        parts.append(f"{k}={val}")
+    return ", ".join(parts)
+
+
+def _print_header(model: str, think: bool, native: bool) -> None:
+    mode  = "thinking" if think        else "direct"
+    tools = "native"   if native       else "text-fallback"
+    print(f"\n{'─'*60}")
+    print(f"  PDF Agent  |  {model}  |  {mode} mode  |  tools: {tools}")
+    print(f"{'─'*60}")
+    print("  Commands:  'quit' or Ctrl+C to exit")
+    print("  Example:   Summarise /path/to/report.pdf")
+    print(f"{'─'*60}\n")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Entry point
+# ════════════════════════════════════════════════════════════════════════════
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="orchestrator",
+        description="PDF agent — Qwen3.5:9b on Ollama + pdf_extractor tool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""
+        note on tool calling bugs:
+          Ollama < 0.17.5 has a broken Qwen3.5 tool call renderer.
+          Upgrade Ollama first. If issues persist, use --no-native-tools.
+
+        examples:
+          python orchestrator.py
+          python orchestrator.py --think
+          python orchestrator.py --no-native-tools
+          python orchestrator.py --model qwen3:8b --think
+        """),
+    )
+    parser.add_argument("--model",            default="qwen3.5:9b",
+                        help="Ollama model name (default: qwen3.5:9b)")
+    parser.add_argument("--think",            action="store_true",
+                        help="Enable Qwen3 thinking mode (slower, better reasoning)")
+    parser.add_argument("--no-native-tools",  dest="native_tools",
+                        action="store_false", default=True,
+                        help="Use text-based <tool_call> fallback instead of "
+                             "Ollama native tool calling")
+    args = parser.parse_args()
+
+    _print_header(args.model, args.think, args.native_tools)
+
+    agent = PDFAgent(
+        model        = args.model,
+        think        = args.think,
+        native_tools = args.native_tools,
+    )
+
+    while True:
+        try:
+            user_input = input("You: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nBye.")
+            break
+
+        if not user_input:
+            continue
+        if user_input.lower() in ("quit", "exit", "q"):
+            print("Bye.")
+            break
+
+        try:
+            answer = agent.chat(user_input)
+            print(f"\nAgent: {answer}\n")
+        except Exception as exc:
+            print(f"\nError: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
